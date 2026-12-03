@@ -3,13 +3,25 @@
 // loop and bill without those limits, so this fails CI if a direct call appears outside the methods
 // below. It reads names, not types, so `storage["setAlarm"]` or an aliased method would slip past: don't.
 // To allow a new call, route it through the scheduler instead, or add it below saying what bounds it.
-import { readdirSync, readFileSync } from "node:fs";
+// TypeScript 7 ships no in-process compiler API, so this parses through its (unstable) API server: every
+// file under src must belong to one of the tsconfig projects below, or the scan throws rather than skip it.
+import { readdirSync } from "node:fs";
 import { join, relative, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import ts from "typescript";
+import type { Node } from "typescript/unstable/ast";
+import {
+  isCallExpression,
+  isConstructorDeclaration,
+  isFunctionDeclaration,
+  isMethodDeclaration,
+  isPropertyAccessExpression,
+} from "typescript/unstable/ast/is";
+import { API } from "typescript/unstable/sync";
 import { describe, expect, it } from "vitest";
 
-const SRC = fileURLToPath(new URL("../../src", import.meta.url));
+const ROOT = fileURLToPath(new URL("../..", import.meta.url));
+const SRC = join(ROOT, "src");
+const PROJECTS = ["tsconfig.app.json", "tsconfig.worker.json"].map((config) => join(ROOT, config));
 
 /** "file#method" → the alarm calls it may make. */
 const ALLOWED: Record<string, string[]> = {
@@ -24,26 +36,33 @@ function sourceFiles(dir: string): string[] {
 }
 
 /** The name of the method or function a node sits in, or "constructor" / "<top level>". */
-function enclosing(node: ts.Node): string {
+function enclosing(node: Node): string {
   for (let n = node.parent; n; n = n.parent) {
-    if (ts.isConstructorDeclaration(n)) return "constructor";
-    if ((ts.isMethodDeclaration(n) || ts.isFunctionDeclaration(n)) && n.name) return n.name.getText();
+    if (isConstructorDeclaration(n)) return "constructor";
+    if ((isMethodDeclaration(n) || isFunctionDeclaration(n)) && n.name) return n.name.getText();
   }
   return "<top level>";
 }
 
 function alarmCalls() {
   const found: string[] = [];
-  for (const file of sourceFiles(SRC)) {
-    const source = ts.createSourceFile(file, readFileSync(file, "utf8"), ts.ScriptTarget.Latest, true);
-    const visit = (node: ts.Node) => {
-      if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)) {
-        const name = node.expression.name.text;
-        if (name === "setAlarm" || name === "deleteAlarm") found.push(`${relative(SRC, file).split(sep).join("/")}#${enclosing(node)}: ${name}`);
-      }
-      ts.forEachChild(node, visit);
-    };
-    visit(source);
+  const api = new API({ cwd: ROOT });
+  try {
+    const projects = api.updateSnapshot({ openProjects: PROJECTS }).getProjects();
+    for (const file of sourceFiles(SRC)) {
+      const source = projects.map((p) => p.program.getSourceFile(file)).find((sf) => sf !== undefined);
+      if (!source) throw new Error(`${file} is in no tsconfig project, so it can't be scanned for alarm calls`);
+      const visit = (node: Node): void => {
+        if (isCallExpression(node) && isPropertyAccessExpression(node.expression)) {
+          const name = node.expression.name.text;
+          if (name === "setAlarm" || name === "deleteAlarm") found.push(`${relative(SRC, file).split(sep).join("/")}#${enclosing(node)}: ${name}`);
+        }
+        node.forEachChild(visit);
+      };
+      visit(source);
+    }
+  } finally {
+    api.close();
   }
   return found;
 }
